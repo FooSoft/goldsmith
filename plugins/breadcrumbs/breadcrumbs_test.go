@@ -23,29 +23,43 @@ func Test(self *testing.T) {
 	)
 }
 
-func TestCycleReturnsError(t *testing.T) {
-	context := new(goldsmith.Context)
-	first, err := context.CreateFileFromReader("first.html", strings.NewReader("first"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := context.CreateFileFromReader("second.html", strings.NewReader("second"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	first.SetProp("CrumbName", "first")
-	first.SetProp("CrumbParent", "second")
-	second.SetProp("CrumbName", "second")
-	second.SetProp("CrumbParent", "first")
-
-	plugin := New()
-	if err := plugin.Process(context, first); err != nil {
-		t.Fatal(err)
-	}
-	if err := plugin.Process(context, second); err != nil {
-		t.Fatal(err)
-	}
-	if err := plugin.Finalize(context); err == nil || !strings.Contains(err.Error(), "cycle") {
-		t.Fatalf("expected a breadcrumb cycle error, got %v", err)
+func TestInvalidHierarchyReturnsError(t *testing.T) {
+	type page struct{ path, name, parent string }
+	for _, tc := range []struct {
+		name  string
+		pages []page
+		want  string
+	}{
+		{"cycle", []page{{"first.html", "first", "second"}, {"second.html", "second", "first"}}, "cycle"},
+		{"undefined parent", []page{{"child.html", "child", "missing"}}, "undefined parent: missing"},
+		{"duplicate name", []page{{"first.html", "same", ""}, {"second.html", "same", ""}}, "duplicate node: same"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			context := new(goldsmith.Context)
+			plugin := New()
+			if err := plugin.Initialize(context); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			for _, page := range tc.pages {
+				file, createErr := context.CreateFileFromReader(page.path, strings.NewReader(page.path))
+				if createErr != nil {
+					t.Fatal(createErr)
+				}
+				file.SetProp("CrumbName", page.name)
+				if page.parent != "" {
+					file.SetProp("CrumbParent", page.parent)
+				}
+				if err = plugin.Process(context, file); err != nil {
+					break
+				}
+			}
+			if err == nil {
+				err = plugin.Finalize(context)
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got error %v, want %q", err, tc.want)
+			}
+		})
 	}
 }

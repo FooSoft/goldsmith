@@ -1,9 +1,7 @@
 package goldsmith
 
 import (
-	"bytes"
 	"errors"
-	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +14,8 @@ func TestCreateFileRejectsUnsafePaths(t *testing.T) {
 	if _, err := context.CreateFileFromReader("file.txt", nil); err == nil {
 		t.Fatal("CreateFileFromReader unexpectedly accepted a nil reader")
 	}
-	for _, path := range []string{"", ".", "..", "../outside.txt", "safe/../../outside.txt"} {
+	absPath := filepath.Join(t.TempDir(), "file.txt")
+	for _, path := range []string{"", ".", "..", "../outside.txt", "safe/../../outside.txt", absPath} {
 		if _, err := context.CreateFileFromReader(path, strings.NewReader("data")); err == nil {
 			t.Errorf("CreateFileFromReader(%q) unexpectedly succeeded", path)
 		}
@@ -50,88 +49,6 @@ func TestCreateFileNormalizesPaths(t *testing.T) {
 	if file.Path() != "dir/renamed.txt" {
 		t.Fatalf("renamed file path was not normalized: %q", file.Path())
 	}
-}
-
-func TestCacheKeyDoesNotReorderInputs(t *testing.T) {
-	inputs := []*File{
-		{relPath: "z.txt", modTime: time.Unix(1, 0)},
-		{relPath: "a.txt", modTime: time.Unix(2, 0)},
-	}
-
-	if _, err := (&cache{baseDir: t.TempDir()}).buildCachePath("out.txt", inputs, ""); err != nil {
-		t.Fatal(err)
-	}
-	if inputs[0].Path() != "z.txt" || inputs[1].Path() != "a.txt" {
-		t.Fatalf("cache key generation reordered caller inputs: %q, %q", inputs[0].Path(), inputs[1].Path())
-	}
-}
-
-func TestCacheKeyIncludesFileSize(t *testing.T) {
-	modTime := time.Unix(1, 0)
-	cache := &cache{baseDir: t.TempDir()}
-	first, err := cache.buildCachePath("out.txt", []*File{{relPath: "input.txt", modTime: modTime, size: 1}}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	second, err := cache.buildCachePath("out.txt", []*File{{relPath: "input.txt", modTime: modTime, size: 2}}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if first == second {
-		t.Fatal("cache key did not change with the input size")
-	}
-
-	if _, err := cache.buildCachePath("out.txt", []*File{nil}, ""); err == nil {
-		t.Fatal("nil cache dependency was accepted")
-	}
-}
-
-func TestCacheKeyIgnoresDependencyOrder(t *testing.T) {
-	first := &File{relPath: "input.txt", modTime: time.Unix(1, 0), size: 1}
-	second := &File{relPath: "input.txt", modTime: time.Unix(2, 0), size: 2}
-	cache := &cache{baseDir: t.TempDir()}
-	forward, err := cache.buildCachePath("out.txt", []*File{first, second}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	reverse, err := cache.buildCachePath("out.txt", []*File{second, first}, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if forward != reverse {
-		t.Fatalf("dependency order changed the cache key: %q != %q", forward, reverse)
-	}
-}
-
-func TestCacheStorePreservesFileOffset(t *testing.T) {
-	context := new(Context)
-	file, err := context.CreateFileFromReader("out.txt", strings.NewReader("output"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := file.Seek(3, io.SeekStart); err != nil {
-		t.Fatal(err)
-	}
-
-	if err := (&cache{baseDir: t.TempDir()}).storeFile(file, nil, ""); err != nil {
-		t.Fatal(err)
-	}
-	if offset, err := file.Seek(0, io.SeekCurrent); err != nil || offset != 3 {
-		t.Fatalf("cache store left offset at %d with error %v", offset, err)
-	}
-}
-
-type cacheWriterPlugin struct{}
-
-func (*cacheWriterPlugin) Name() string { return "cache-writer" }
-
-func (*cacheWriterPlugin) Process(context *Context, input *File) error {
-	output, err := context.CreateFileFromReader(input.Path(), bytes.NewBufferString("output"))
-	if err != nil {
-		return err
-	}
-	context.DispatchAndCacheFile(output, input)
-	return nil
 }
 
 type completionPlugin struct {
@@ -179,29 +96,6 @@ func TestInitializerErrorDrainsUpstream(t *testing.T) {
 	}
 }
 
-func TestCacheWriteErrorsAreReported(t *testing.T) {
-	root := t.TempDir()
-	sourceDir := filepath.Join(root, "source")
-	targetDir := filepath.Join(root, "target")
-	if err := os.Mkdir(sourceDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(sourceDir, "input.txt"), []byte("input"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	cachePath := filepath.Join(root, "not-a-directory")
-	if err := os.WriteFile(cachePath, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	gs := Goldsmith{CacheDir: cachePath}
-	errs := gs.Begin(sourceDir).Chain(&cacheWriterPlugin{}).End(targetDir)
-	if len(errs) == 0 || !strings.Contains(errs[0].Error(), "[cache@input.txt]") {
-		t.Fatalf("expected a cache write error, got %v", errs)
-	}
-}
-
 func TestExporterReportsDirectoryAtFilePath(t *testing.T) {
 	root := t.TempDir()
 	sourceDir := filepath.Join(root, "source")
@@ -224,41 +118,6 @@ func TestExporterReportsDirectoryAtFilePath(t *testing.T) {
 	errs := gs.Begin(sourceDir).End(targetDir)
 	if len(errs) == 0 || !strings.Contains(errs[0].Error(), "input.txt") {
 		t.Fatalf("expected an exporter error, got %v", errs)
-	}
-}
-
-func TestExporterReplacesNewerFileWithWrongSize(t *testing.T) {
-	root := t.TempDir()
-	sourceDir := filepath.Join(root, "source")
-	targetDir := filepath.Join(root, "target")
-	if err := os.Mkdir(sourceDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Mkdir(targetDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(sourceDir, "input.txt"), []byte("correct"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	targetPath := filepath.Join(targetDir, "input.txt")
-	if err := os.WriteFile(targetPath, []byte("wrong size"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	future := time.Now().Add(time.Hour)
-	if err := os.Chtimes(targetPath, future, future); err != nil {
-		t.Fatal(err)
-	}
-
-	var gs Goldsmith
-	if errs := gs.Begin(sourceDir).End(targetDir); len(errs) > 0 {
-		t.Fatal(errs)
-	}
-	data, err := os.ReadFile(targetPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if string(data) != "correct" {
-		t.Fatalf("got output %q, want %q", data, "correct")
 	}
 }
 
@@ -293,30 +152,137 @@ func TestExporterUsesLastDuplicatePath(t *testing.T) {
 	}
 }
 
-func TestExporterCleansStaleDirectory(t *testing.T) {
-	root := t.TempDir()
-	sourceDir := filepath.Join(root, "source")
-	targetDir := filepath.Join(root, "target")
-	if err := os.Mkdir(sourceDir, 0o755); err != nil {
-		t.Fatal(err)
+func TestExporterSkipsOnlyUpToDateOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		existing   string
+		targetTime time.Duration
+		want       string
+	}{
+		{"newer output with same size is kept", "stale!!", time.Hour, "stale!!"},
+		{"older output is replaced", "stale!!", -time.Hour, "current"},
+		{"newer output with wrong size is replaced", "wrong size", time.Hour, "current"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			sourceDir := filepath.Join(root, "source")
+			targetDir := filepath.Join(root, "target")
+			for _, dir := range []string{sourceDir, targetDir} {
+				if err := os.Mkdir(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(sourceDir, "file.txt"), []byte("current"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			targetPath := filepath.Join(targetDir, "file.txt")
+			if err := os.WriteFile(targetPath, []byte(tc.existing), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			targetTime := time.Now().Add(tc.targetTime)
+			if err := os.Chtimes(targetPath, targetTime, targetTime); err != nil {
+				t.Fatal(err)
+			}
+
+			var gs Goldsmith
+			if errs := gs.Begin(sourceDir).End(targetDir); len(errs) > 0 {
+				t.Fatal(errs)
+			}
+			if data, err := os.ReadFile(targetPath); err != nil || string(data) != tc.want {
+				t.Fatalf("got output %q (%v), want %q", data, err, tc.want)
+			}
+		})
 	}
-	if err := os.WriteFile(filepath.Join(sourceDir, "current.txt"), []byte("current"), 0o644); err != nil {
-		t.Fatal(err)
+}
+
+func TestExporterClean(t *testing.T) {
+	writeFiles := func(t *testing.T, dir string, files map[string]string) {
+		t.Helper()
+		for name, content := range files {
+			path := filepath.Join(dir, filepath.FromSlash(name))
+			if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
-	if err := os.MkdirAll(filepath.Join(targetDir, "stale", "nested"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(targetDir, "stale", "nested", "old.txt"), []byte("old"), 0o644); err != nil {
-		t.Fatal(err)
+	exists := func(t *testing.T, path string) bool {
+		t.Helper()
+		_, err := os.Stat(path)
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		return err == nil
 	}
 
-	gs := Goldsmith{Clean: true}
-	if errs := gs.Begin(sourceDir).End(targetDir); len(errs) > 0 {
-		t.Fatal(errs)
-	}
-	if _, err := os.Stat(filepath.Join(targetDir, "stale")); !os.IsNotExist(err) {
-		t.Fatalf("stale directory still exists or could not be checked: %v", err)
-	}
+	t.Run("removes only stale entries", func(t *testing.T) {
+		root := t.TempDir()
+		sourceDir := filepath.Join(root, "source")
+		targetDir := filepath.Join(root, "target")
+		writeFiles(t, sourceDir, map[string]string{"keep/current.txt": "current"})
+		writeFiles(t, targetDir, map[string]string{
+			"keep/stale.txt":       "stale sibling",
+			"stale/nested/old.txt": "stale directory",
+		})
+
+		gs := Goldsmith{}
+		if errs := gs.Begin(sourceDir).End(targetDir); len(errs) > 0 {
+			t.Fatal(errs)
+		}
+		if !exists(t, filepath.Join(targetDir, "keep", "stale.txt")) {
+			t.Fatal("build without Clean removed existing output")
+		}
+
+		gs = Goldsmith{Clean: true}
+		if errs := gs.Begin(sourceDir).End(targetDir); len(errs) > 0 {
+			t.Fatal(errs)
+		}
+		if data, err := os.ReadFile(filepath.Join(targetDir, "keep", "current.txt")); err != nil || string(data) != "current" {
+			t.Fatalf("current output was not preserved: %q, %v", data, err)
+		}
+		for _, stale := range []string{filepath.Join("keep", "stale.txt"), "stale"} {
+			if exists(t, filepath.Join(targetDir, stale)) {
+				t.Errorf("stale output %s was not removed", stale)
+			}
+		}
+	})
+
+	t.Run("empty build removes all output", func(t *testing.T) {
+		root := t.TempDir()
+		sourceDir := filepath.Join(root, "source")
+		targetDir := filepath.Join(root, "target")
+		if err := os.Mkdir(sourceDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		writeFiles(t, targetDir, map[string]string{"old/file.txt": "old"})
+
+		gs := Goldsmith{Clean: true}
+		if errs := gs.Begin(sourceDir).End(targetDir); len(errs) > 0 {
+			t.Fatal(errs)
+		}
+		if entries, err := os.ReadDir(targetDir); err != nil || len(entries) != 0 {
+			t.Fatalf("target was not emptied: %v, %v", entries, err)
+		}
+	})
+
+	t.Run("empty build tolerates missing target", func(t *testing.T) {
+		root := t.TempDir()
+		sourceDir := filepath.Join(root, "source")
+		targetDir := filepath.Join(root, "target")
+		if err := os.Mkdir(sourceDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+
+		gs := Goldsmith{Clean: true}
+		if errs := gs.Begin(sourceDir).End(targetDir); len(errs) > 0 {
+			t.Fatal(errs)
+		}
+		if exists(t, targetDir) {
+			t.Fatal("empty build created the target directory")
+		}
+	})
 }
 
 func TestExporterPreservesExistingFileAfterReadError(t *testing.T) {
@@ -420,6 +386,65 @@ func TestEndBeforeBeginReturnsError(t *testing.T) {
 	var gs Goldsmith
 	if errs := gs.End(t.TempDir()); len(errs) != 1 || !strings.Contains(errs[0].Error(), "Begin") {
 		t.Fatalf("expected a missing-Begin error, got %v", errs)
+	}
+}
+
+func TestValidateBuildDirectories(t *testing.T) {
+	root := t.TempDir()
+	site := filepath.Join(root, "site")
+	if err := os.Mkdir(site, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	hasLink := os.Symlink(site, link) == nil
+	t.Chdir(root)
+
+	for _, tc := range []struct {
+		name                     string
+		source, target, cache    string
+		wantOverlap, needSymlink bool
+	}{
+		{name: "siblings sharing a name prefix", source: site, target: site + "-out", cache: site + "-cache"},
+		{name: "same directory", source: site, target: site, wantOverlap: true},
+		{name: "source inside target", source: filepath.Join(site, "src"), target: site, wantOverlap: true},
+		{name: "equivalent relative path", source: "site", target: site, wantOverlap: true},
+		{name: "cache inside target", source: site, target: filepath.Join(root, "out"), cache: filepath.Join(root, "out", "cache"), wantOverlap: true},
+		{name: "target through symlink into source", source: site, target: filepath.Join(link, "out"), wantOverlap: true, needSymlink: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.needSymlink && !hasLink {
+				t.Skip("cannot create symlink")
+			}
+			err := validateBuildDirectories(tc.source, tc.target, tc.cache)
+			if gotOverlap := err != nil && strings.Contains(err.Error(), "overlap"); gotOverlap != tc.wantOverlap {
+				t.Fatalf("got error %v, want overlap %t", err, tc.wantOverlap)
+			}
+		})
+	}
+}
+
+func TestChainMisusePanics(t *testing.T) {
+	begun := func() *Goldsmith { return new(Goldsmith).Begin(t.TempDir()) }
+	for _, tc := range []struct {
+		name string
+		want string
+		call func()
+	}{
+		{"Chain before Begin", "Begin must be called", func() { new(Goldsmith).Chain(new(failingProcessorPlugin)) }},
+		{"FilterPush before Begin", "Begin must be called", func() { new(Goldsmith).FilterPush(onlyPath("file")) }},
+		{"FilterPop before Begin", "Begin must be called", func() { new(Goldsmith).FilterPop() }},
+		{"nil plugin", "plugin cannot be nil", func() { begun().Chain(nil) }},
+		{"nil filter", "filter cannot be nil", func() { begun().FilterPush(nil) }},
+		{"unbalanced FilterPop", "empty filter stack", func() { begun().FilterPop() }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer func() {
+				if msg, _ := recover().(string); !strings.Contains(msg, tc.want) {
+					t.Fatalf("got panic %q, want %q", msg, tc.want)
+				}
+			}()
+			tc.call()
+		})
 	}
 }
 

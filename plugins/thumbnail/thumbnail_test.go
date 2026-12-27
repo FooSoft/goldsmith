@@ -2,12 +2,15 @@ package thumbnail
 
 import (
 	"bytes"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -116,13 +119,52 @@ func TestThumbnailStylesAndFormats(t *testing.T) {
 			if result.Bounds() != tc.want {
 				t.Fatalf("got %v, want %v", result.Bounds(), tc.want)
 			}
-			if tc.style == Pad && result.At(0, 0) != color.White {
-				r, g, b, a := result.At(0, 0).RGBA()
-				if r != 65535 || g != 65535 || b != 65535 || a != 65535 {
+			if tc.style == Pad {
+				if r, g, b, a := result.At(0, 0).RGBA(); r != 0xffff || g != 0xffff || b != 0xffff || a != 0xffff {
 					t.Fatal("padding color was not applied")
 				}
 			}
 		})
+	}
+}
+
+func TestUnsupportedThumbnailFormatReturnsError(t *testing.T) {
+	context := new(goldsmith.Context)
+	file, err := context.CreateFileFromReader("input.png", strings.NewReader("not decoded"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New().thumbnail(context, file, "thumb.bmp"); err == nil || !strings.Contains(err.Error(), "unsupported image format") {
+		t.Fatalf("got error %v, want an unsupported format error", err)
+	}
+}
+
+func TestNamerControlsThumbnailPaths(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "target")
+	namer := func(path string, size int) string {
+		if path == "image_2.jpg" {
+			return ""
+		}
+		return fmt.Sprintf("thumbs/%d/%s", size, path)
+	}
+	var gs goldsmith.Goldsmith
+	if errs := gs.Begin("testdata/source").Chain(New().Size(16).Namer(namer)).End(target); len(errs) > 0 {
+		t.Fatal(errs)
+	}
+
+	var outputs []string
+	err := filepath.WalkDir(target, func(path string, entry fs.DirEntry, err error) error {
+		if err == nil && !entry.IsDir() {
+			rel, _ := filepath.Rel(target, path)
+			outputs = append(outputs, filepath.ToSlash(rel))
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"image_1.png", "image_2.jpg", "thumbs/16/image_1.png"}; !slices.Equal(outputs, want) {
+		t.Fatalf("got outputs %v, want %v", outputs, want)
 	}
 }
 

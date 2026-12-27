@@ -2,6 +2,7 @@ package tags
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -36,21 +37,37 @@ func TestTagsAcceptStringSlice(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	file.SetProp("Tags", []string{"first", "second"})
+	file.SetProp("Tags", []string{"first", "second", "first", "!!!"})
 
 	plugin := New()
 	if err := plugin.Process(context, file); err != nil {
 		t.Fatal(err)
 	}
 	state, ok := file.Props()["TagState"].(*TagState)
-	if !ok || len(state.CurrentTags) != 2 {
-		t.Fatalf("tags were not populated: %#v", state)
+	if !ok {
+		t.Fatalf("tag state has type %T", file.Props()["TagState"])
+	}
+	var names []string
+	for _, info := range state.CurrentTags {
+		names = append(names, info.RawName)
+	}
+	slices.Sort(names)
+	if want := []string{"first", "second"}; !slices.Equal(names, want) {
+		t.Fatalf("got tags %v, want %v (duplicates and unsafe-only tags skipped)", names, want)
 	}
 }
 
-func TestSafeTagHasNoTrailingSeparator(t *testing.T) {
-	if actual := safeTag(" tag! "); actual != "tag" {
-		t.Fatalf("safeTag returned %q, want %q", actual, "tag")
+func TestSafeTag(t *testing.T) {
+	for raw, want := range map[string]string{
+		" tag! ":      "tag",
+		"Foo  Bar":    "foo-bar",
+		"c++ & go!":   "c-go",
+		"!!!":         "",
+		"Ünïcödé 123": "ünïcödé-123",
+	} {
+		if got := safeTag(raw); got != want {
+			t.Errorf("safeTag(%q) = %q, want %q", raw, got, want)
+		}
 	}
 }
 

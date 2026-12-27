@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -48,6 +49,46 @@ func TestFilterScopesAndPassthrough(t *testing.T) {
 			t.Errorf("passthrough output %s: %q, %v", name, data, err)
 		}
 	}
+}
+
+// Files created inside a filter scope did not exist when the filter was
+// pushed, so the filter must not hide them from later plugins in that scope.
+func TestFilterScopeDoesNotApplyToGeneratedFiles(t *testing.T) {
+	root := t.TempDir()
+	source, target := filepath.Join(root, "source"), filepath.Join(root, "target")
+	if err := os.Mkdir(source, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"a.txt", "b.txt"} {
+		if err := os.WriteFile(filepath.Join(source, name), []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recorder := new(filterRecorder)
+	var gs Goldsmith
+	errs := gs.Begin(source).
+		FilterPush(onlyPath("a.txt")).Chain(fileGenerator("gen.txt")).Chain(recorder).FilterPop().
+		End(target)
+	if len(errs) > 0 {
+		t.Fatal(errs)
+	}
+	slices.Sort(recorder.files)
+	if want := []string{"a.txt", "gen.txt"}; !slices.Equal(recorder.files, want) {
+		t.Errorf("processed %v, want %v", recorder.files, want)
+	}
+}
+
+type fileGenerator string
+
+func (fileGenerator) Name() string { return "file-generator" }
+
+func (g fileGenerator) Finalize(context *Context) error {
+	file, err := context.CreateFileFromReader(string(g), strings.NewReader(string(g)))
+	if err != nil {
+		return err
+	}
+	context.DispatchFile(file)
+	return nil
 }
 
 type onlyPath string
